@@ -12,6 +12,7 @@ Model license: NVIDIA OneWay Noncommercial License (non-commercial research use 
 
 from __future__ import annotations
 
+import contextlib
 import re
 import types
 from dataclasses import dataclass
@@ -27,9 +28,12 @@ from transformers import (
     BitsAndBytesConfig,
     DynamicCache,
     MusicFlamingoForConditionalGeneration,
+    StoppingCriteria,
+    StoppingCriteriaList,
 )
 from transformers.integrations.sdpa_attention import repeat_kv, sdpa_attention_forward
 from transformers.masking_utils import AttentionMaskInterface, sdpa_mask
+from transformers.models.musicflamingo.modeling_musicflamingo import apply_rotary_time_emb
 
 MODEL_ID = "nvidia/music-flamingo-2601-hf"
 SAMPLE_RATE = 16_000  # Music Flamingo expects 16 kHz mono audio
@@ -76,19 +80,29 @@ class FlamingoTagger:
 def load_model(model_id: str = MODEL_ID) -> FlamingoTagger:
     """Load Music Flamingo onto a single ~10 GB GPU.
 
-    The Qwen2.5-7B language model is quantized to 8-bit (bitsandbytes LLM.int8);
-    the audio encoder and projector stay in fp16. The token-embedding table and the
-    LM head (~1 GB each) live in CPU RAM: generation only needs one embedding lookup
-    and one LM-head row-vector product per step, which is cheap on CPU, and moving
-    them off the GPU keeps peak VRAM around 8.2 GB for a 7-minute song.
+    The Qwen2.5-7B language model is quantized to 8-bit (bitsandbytes LLM.int8) and
+    stays on the GPU (~6.1 GB). Everything else is kept off it where that is cheap:
+    - the token-embedding table and LM head (~1 GB each) run on the CPU: generation
+      needs one embedding lookup and one LM-head row-vector product per step;
+    - the fp16 audio encoder's 32 layers (~1.2 GB) live in pinned RAM and each layer is
+      copied to the GPU only for its own forward call (encoding a 7.5-minute song takes ~1.3 s).
+    Measured peak VRAM is ~6.7-7.0 GB for 3-6 minute songs and ~7.1 GB for a 7.5-minute one,
+    plus ~0.4 GB of CUDA context.
+
+    This matters on a 10 GB card that also drives the desktop: when the card is
+    over-committed, Windows pages GPU memory to system RAM, which is very slow and can end
+    in a GPU reset that CUDA reports as "an illegal memory access was encountered".
     """
     processor = AutoProcessor.from_pretrained(model_id)
     quant = BitsAndBytesConfig(
         load_in_8bit=True,
-        llm_int8_skip_modules=["audio_tower", "multi_modal_projector", "lm_head"],
+        # Full module-name prefixes: transformers matches these from the start of the name,
+        # so a bare "audio_tower" would silently quantize the audio encoder too.
+        llm_int8_skip_modules=["model.audio_tower", "model.multi_modal_projector", "lm_head"],
         llm_int8_enable_fp32_cpu_offload=True,  # allows the CPU entries in device_map
     )
     device_map = {
+        "model.audio_tower.layers": "cpu",  # streamed to the GPU layer by layer, see below
         "model.audio_tower": 0,
         "model.multi_modal_projector": 0,
         "model.pos_emb": 0,
@@ -108,8 +122,38 @@ def load_model(model_id: str = MODEL_ID) -> FlamingoTagger:
     model.eval()
     _run_on_cpu(model.model.language_model.embed_tokens, torch.float16)
     _run_on_cpu(model.lm_head, torch.float32)  # CPU fp16 matmuls are slow
-    _batch_audio_tower(model.model.audio_tower, AUDIO_WINDOW_BATCH)
+    for layer in model.model.audio_tower.layers:
+        _stream_from_pinned_ram(layer, torch.float16)
     return FlamingoTagger(model=model, processor=processor)
+
+
+def _take_offloaded_weights(module: torch.nn.Module, dtype: torch.dtype, pin: bool = False) -> list:
+    """Pull the CPU copies of a "cpu"-mapped module's weights out of accelerate.
+
+    For "cpu" entries in a device map, accelerate leaves the parameters on the meta device
+    and keeps the real tensors in a `weights_map` on each submodule's hook. This puts them
+    back on the modules as ordinary CPU parameters (pinned if requested), removes the hooks,
+    and returns (submodule, name, tensor) for each one.
+    """
+    from accelerate.hooks import SequentialHook, remove_hook_from_module
+
+    taken = []
+    for sub in module.modules():
+        hook = getattr(sub, "_hf_hook", None)
+        hooks = hook.hooks if isinstance(hook, SequentialHook) else [hook]
+        weights_map = next((h.weights_map for h in hooks if getattr(h, "weights_map", None) is not None), None)
+        if weights_map is None:
+            continue
+        for name, param in sub._parameters.items():
+            if param is not None:  # e.g. lm_head.bias is None
+                t = weights_map[name].to("cpu", dtype)
+                taken.append((sub, name, t.pin_memory() if pin else t))
+    # Detaching the hooks first: accelerate restores weights to their original device when it
+    # detaches, which would otherwise put a second copy of these weights back on the GPU.
+    remove_hook_from_module(module, recurse=True)
+    for sub, name, t in taken:
+        sub._parameters[name] = torch.nn.Parameter(t, requires_grad=False)
+    return taken
 
 
 def _run_on_cpu(module: torch.nn.Module, dtype: torch.dtype) -> None:
@@ -120,11 +164,7 @@ def _run_on_cpu(module: torch.nn.Module, dtype: torch.dtype) -> None:
     the LM head). Instead, materialise the weights on CPU and only move the small
     activations across.
     """
-    from accelerate.hooks import remove_hook_from_module
-
-    weights = module._hf_hook.weights_map["weight"]
-    remove_hook_from_module(module)
-    module.weight = torch.nn.Parameter(weights.to("cpu", dtype), requires_grad=False)
+    _take_offloaded_weights(module, dtype)
 
     def to_cpu(mod, args):
         x = args[0].to("cpu")
@@ -134,23 +174,25 @@ def _run_on_cpu(module: torch.nn.Module, dtype: torch.dtype) -> None:
     module.register_forward_hook(lambda mod, args, out: out.to(0, torch.float16 if dtype == torch.float16 else out.dtype))
 
 
-def _batch_audio_tower(tower: torch.nn.Module, batch: int) -> None:
-    """Make the audio encoder process 30 s windows `batch` at a time.
+def _stream_from_pinned_ram(module: torch.nn.Module, dtype: torch.dtype) -> None:
+    """Keep a "cpu"-mapped module's weights in pinned RAM and copy them to the GPU per forward call.
 
-    Windows are encoded independently, so this gives identical results while capping
-    the encoder's activation memory regardless of song length.
+    Used for the audio encoder layers (~37 MB each): only the layer that is running occupies
+    VRAM. Copies from page-locked memory are fast and asynchronous, and the GPU copy is freed
+    as soon as the layer returns.
     """
-    forward = tower.forward
+    weights = _take_offloaded_weights(module, dtype, pin=True)
 
-    def batched_forward(input_features, input_features_mask=None, **kwargs):
-        outs = [
-            forward(input_features[i : i + batch], input_features_mask=input_features_mask[i : i + batch], **kwargs)
-            for i in range(0, input_features.shape[0], batch)
-        ]
-        outs[0].last_hidden_state = torch.cat([o.last_hidden_state for o in outs])
-        return outs[0]
+    def load(mod, args):
+        for sub, name, pinned in weights:
+            sub._parameters[name].data = pinned.to(0, non_blocking=True)
 
-    tower.forward = batched_forward
+    def unload(mod, args, out):
+        for sub, name, pinned in weights:
+            sub._parameters[name].data = pinned
+
+    module.register_forward_pre_hook(load)
+    module.register_forward_hook(unload)
 
 
 def _decode_with_av(path: str) -> tuple[np.ndarray, int]:
@@ -169,13 +211,23 @@ def _decode_with_av(path: str) -> tuple[np.ndarray, int]:
         return np.concatenate(chunks), stream.rate
 
 
+def _is_ffmpeg_only(path: str) -> bool:
+    """True for containers libsndfile can't read (WebM/Matroska, MP4/M4A), whatever the extension."""
+    with open(path, "rb") as f:
+        head = f.read(12)
+    return head.startswith(b"\x1a\x45\xdf\xa3") or head[4:8] == b"ftyp"
+
+
 def _load_audio(path: str) -> np.ndarray:
     """Decode an audio file to a 16 kHz mono float32 array."""
-    try:
-        data, sr = sf.read(path, dtype="float32", always_2d=True)
-        mono = data.mean(axis=1)
-    except sf.LibsndfileError:  # e.g. WebM/Opus saved with a .mp3 extension
+    if _is_ffmpeg_only(path):  # e.g. WebM/Opus saved with a .mp3 extension
         mono, sr = _decode_with_av(path)
+    else:
+        try:
+            data, sr = sf.read(path, dtype="float32", always_2d=True)
+            mono = data.mean(axis=1)
+        except sf.LibsndfileError:
+            mono, sr = _decode_with_av(path)
     wav = torch.from_numpy(np.ascontiguousarray(mono))
     if sr != SAMPLE_RATE:
         wav = AF.resample(wav, sr, SAMPLE_RATE)
@@ -201,13 +253,39 @@ def _parse_tags(text: str, n: int) -> list[str]:
     return tags
 
 
-@torch.inference_mode()
+class _StopAfterTags(StoppingCriteria):
+    """Stop generating once the output contains `n` complete tags.
+
+    Without this the model sometimes keeps listing tags until max_new_tokens
+    (~6 tokens/s on this setup, so a rambling answer can cost 30 s).
+    """
+
+    def __init__(self, tokenizer, prompt_len: int, n: int):
+        self.tokenizer, self.prompt_len, self.n = tokenizer, prompt_len, n
+
+    def __call__(self, input_ids, scores, **kwargs):
+        text = self.tokenizer.decode(input_ids[0, self.prompt_len:], skip_special_tokens=True)
+        finished = ",".join(re.split(r"[,\n;]", text)[:-1])  # drop the tag still being written
+        done = len(_parse_tags(finished, self.n)) >= self.n
+        return torch.full((input_ids.shape[0],), done, dtype=torch.bool, device=input_ids.device)
+
+
 def tag_song(model: FlamingoTagger, song: str, n: int) -> list[str]:
     """Return at most `n` descriptive tags for the audio file at `song`."""
     if n <= 0:
         return []
-    m, processor = model.model, model.processor
+    try:
+        return _tag_song(model, song, n)
+    finally:
+        # Hand cached-but-unused VRAM back to the driver so the process only holds what it needs
+        # between songs (other apps' usage changes while a long batch runs).
+        with contextlib.suppress(Exception):
+            torch.cuda.empty_cache()
 
+
+@torch.inference_mode()
+def _tag_song(model: FlamingoTagger, song: str, n: int) -> list[str]:
+    m, processor = model.model, model.processor
     conversation = [
         {
             "role": "user",
@@ -219,37 +297,62 @@ def tag_song(model: FlamingoTagger, song: str, n: int) -> list[str]:
     ]
     prompt = processor.apply_chat_template(conversation, tokenize=False, add_generation_prompt=True)
     inputs = processor(text=[prompt], audio=[_load_audio(song)], return_tensors="pt")
-    input_ids = inputs["input_ids"]
+    input_ids = inputs["input_ids"].to(0)
 
-    # Prefill all but the last prompt token in chunks; a song is ~750 tokens per 30 s,
-    # and prefilling them in one pass would not fit in 10 GB of VRAM.
-    cache = _prefill(m, input_ids, inputs["input_features"], inputs["input_features_mask"])
+    embeds = m.model.get_input_embeddings()(input_ids)  # lookup runs on CPU, result on GPU
+    _merge_audio(m.model, input_ids, embeds, inputs["input_features"], inputs["input_features_mask"])
+    cache = _prefill(m.model, embeds)
+    del embeds
 
     out = m.generate(
-        input_ids=input_ids.to(0),
-        attention_mask=torch.ones_like(input_ids, device=0),
+        input_ids=input_ids,
+        attention_mask=torch.ones_like(input_ids),
         past_key_values=cache,
         max_new_tokens=16 * n + 32,
         do_sample=False,
+        stopping_criteria=StoppingCriteriaList([_StopAfterTags(processor.tokenizer, input_ids.shape[1], n)]),
     )
     text = processor.batch_decode(out[:, input_ids.shape[1]:], skip_special_tokens=True)[0]
     return _parse_tags(text, n)
 
 
-def _prefill(m, input_ids, input_features, input_features_mask) -> DynamicCache:
-    """Merge audio into the prompt embeddings and fill a KV cache chunk by chunk."""
-    core = m.model
-    input_ids = input_ids.to(0)
-    embeds = core.get_input_embeddings()(input_ids)  # lookup runs on CPU, result on GPU
-    audio = core.get_audio_features(
-        input_features.to(0, torch.float16), input_features_mask.to(0), input_ids=input_ids, return_dict=True
-    ).pooler_output
-    mask = core.get_placeholder_mask(input_ids, inputs_embeds=embeds, audio_features=audio)
-    embeds = embeds.masked_scatter(mask, audio.to(embeds.dtype))
-    del audio
+def _merge_audio(core, input_ids, embeds, input_features, input_features_mask) -> None:
+    """Encode the song a few 30 s windows at a time and write the results into `embeds` in place.
 
-    cache = DynamicCache(config=m.config.get_text_config(decoder=True))
-    for start in range(0, input_ids.shape[1] - 1, PREFILL_CHUNK):
-        end = min(start + PREFILL_CHUNK, input_ids.shape[1] - 1)
+    Same computation as `MusicFlamingoModel.get_audio_features` + `masked_scatter`, but the encoder,
+    rotary time embedding (done in float64) and projector only ever hold AUDIO_WINDOW_BATCH windows,
+    so memory no longer grows with song length.
+    """
+    tower = core.audio_tower
+    feats = input_features.to(0, torch.float16)
+    feats_mask = input_features_mask.to(0)
+    _, post_lengths = tower._get_feat_extract_output_lengths(feats_mask.sum(-1).to(torch.long))
+    _, window_len = tower._get_feat_extract_output_lengths(torch.tensor(feats.shape[-1]))
+    timestamps = core._build_audio_timestamps(input_ids, post_lengths, int(window_len))
+    positions = (input_ids[0] == core.config.audio_token_id).nonzero().squeeze(1)
+
+    filled = 0
+    for i in range(0, feats.shape[0], AUDIO_WINDOW_BATCH):
+        batch = slice(i, i + AUDIO_WINDOW_BATCH)
+        hidden = tower(feats[batch], input_features_mask=feats_mask[batch], return_dict=True).last_hidden_state
+        cos, sin = core.pos_emb(timestamps[batch].to(hidden.device), seq_len=hidden.shape[-2])
+        audio = core.multi_modal_projector(apply_rotary_time_emb(hidden, cos, sin))
+        valid = torch.arange(audio.shape[1], device=audio.device)[None, :] < post_lengths[batch, None]
+        audio = audio[valid]
+        embeds[0, positions[filled : filled + audio.shape[0]]] = audio.to(embeds.dtype)
+        filled += audio.shape[0]
+    if filled != positions.numel():
+        raise RuntimeError(f"audio features ({filled}) don't match audio tokens ({positions.numel()})")
+
+
+def _prefill(core, embeds) -> DynamicCache:
+    """Fill a KV cache with all but the last prompt token, PREFILL_CHUNK tokens at a time.
+
+    A song is ~750 tokens per 30 s; one pass over a long song would not fit in 10 GB.
+    """
+    cache = DynamicCache(config=core.config.get_text_config(decoder=True))
+    length = embeds.shape[1] - 1
+    for start in range(0, length, PREFILL_CHUNK):
+        end = min(start + PREFILL_CHUNK, length)
         core.language_model(inputs_embeds=embeds[:, start:end], past_key_values=cache, use_cache=True)
     return cache
